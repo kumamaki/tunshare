@@ -9,6 +9,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 - MAIN now has `scrub-anchor` for `com.tunshare`. Filter `anchor` never ran the MSS clamp, so fat TLS still RST until that hook existed.
+- Inbound `max-mss` sits above the catch-all `scrub in all`. pf scrub is first-match, so the clamp never ran while that catch-all was first.
 
 ## [0.4.0] - 2026-09-15
 
