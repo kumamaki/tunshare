@@ -419,6 +419,8 @@ async fn restore_contract(
     fs::write(PF_MAIN_PATH, &merged).map_err(TunshareError::Io)?;
     validate_pfctl(&["-n", "-f", PF_MAIN_PATH]).await?;
     load_pfctl(&["-f", PF_MAIN_PATH]).await?;
+    // Choke point for start-sharing and health-heal reloads alike.
+    tracing::info!(vpn_if = %vpn_if, lan_if = %lan_if, mss, "pf rules loaded");
     Ok(())
 }
 

@@ -8,6 +8,7 @@ mod config;
 mod doctor;
 mod error;
 mod health;
+mod logging;
 mod session;
 mod status;
 mod system;
@@ -195,6 +196,18 @@ async fn run_app() -> Result<()> {
 
     // Create app state
     let mut app = App::new();
+
+    // Install file logging before anything else logs so the startup
+    // sequence is captured on disk.
+    app.file_log = logging::init();
+    let log_path = app
+        .file_log
+        .as_ref()
+        .map(|file_log| file_log.path().display().to_string());
+    match log_path {
+        Some(path) => app.log_info(format!("Log dir → {path}")),
+        None => app.log_warning("File logging unavailable"),
+    }
 
     // Main loop using tokio for non-blocking event polling
     let mut interval = tokio::time::interval(Duration::from_millis(50));

@@ -29,6 +29,7 @@ use tokio::sync::mpsc;
 
 use crate::config::{Config, ListsConfig};
 use crate::health::{HealthStatus, VpnDropStrategy};
+use crate::logging::FileLog;
 use crate::session::SharingSession;
 use crate::system::{DhcpServer, InterfaceInfo};
 
@@ -48,6 +49,9 @@ pub struct App {
     pub selected_lan: Option<usize>,
     pub session: Option<SharingSession>,
     pub logs: VecDeque<LogEntry>,
+    /// Always-on file logger (`v` toggles verbosity). `None` when setup
+    /// failed — the panel log still works either way.
+    pub file_log: Option<FileLog>,
     pub state: AppState,
     pub selected_menu_item: usize,
     pub should_quit: bool,
@@ -149,6 +153,7 @@ impl App {
             selected_lan: None,
             session: None,
             logs: VecDeque::with_capacity(log::MAX_LOG_ENTRIES),
+            file_log: None,
             state: AppState::Menu,
             selected_menu_item: 0,
             should_quit: false,
@@ -271,18 +276,20 @@ impl App {
     /// Help text for the current state. Rendered in the bottom status bar.
     pub fn help_text(&self) -> &'static str {
         if self.pending_op.is_some() {
-            return "Esc: Cancel  q: Force quit";
+            return "Esc: Cancel  v: Log debug  q: Force quit";
         }
 
         match self.state {
             AppState::Menu if self.is_sharing() => {
-                "↑/↓: Navigate  Enter: Select  d: Debug  l: Domain filters  q: Quit"
+                "↑/↓: Navigate  Enter: Select  d: Debug  l: Domain filters  v: Log debug  q: Quit"
             }
-            AppState::Menu => "↑/↓: Navigate  Enter: Select  l: Logs  q: Quit",
+            AppState::Menu => "↑/↓: Navigate  Enter: Select  l: Logs  v: Log debug  q: Quit",
             AppState::SelectingVpn => "↑/↓: Navigate  Enter: Select  Esc: Cancel",
             AppState::SelectingLan => "↑/↓: Navigate  Enter: Select  ←: Back  Esc: Cancel",
-            AppState::Active if self.show_debug => "d: Hide debug  s: Stop  l: Logs  q: Quit",
-            AppState::Active => "s: Stop  d: Debug  l: Domain filters  q: Quit",
+            AppState::Active if self.show_debug => {
+                "d: Hide debug  s: Stop  l: Logs  v: Log debug  q: Quit"
+            }
+            AppState::Active => "s: Stop  d: Debug  l: Domain filters  v: Log debug  q: Quit",
             AppState::Doctor if self.doctor_has_stale_anchor() => {
                 "↑/↓: Navigate  r: Re-run  c: Clean stale anchor  Esc: Back"
             }

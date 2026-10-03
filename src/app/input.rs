@@ -18,13 +18,28 @@ use super::{AddSourceField, App, AppState};
 impl App {
     /// Main keyboard dispatch.
     pub fn handle_key(&mut self, key: KeyCode) {
-        // While an op is in flight, only Esc (cancel) and q (force-quit) work.
+        // While an op is in flight, only Esc (cancel), q (force-quit), and
+        // v (log verbosity) work — v stays live because start-sharing is
+        // exactly when debug output is needed.
         if self.pending_op.is_some() {
             match key {
+                KeyCode::Char('v') => self.toggle_file_log_verbosity(),
                 KeyCode::Char('q') => self.should_quit = true,
                 KeyCode::Esc => self.cancel_pending_op(),
                 _ => {}
             }
+            return;
+        }
+
+        // 'v' toggles file-log verbosity from anywhere — except text-entry
+        // states, where it must type the character instead.
+        if key == KeyCode::Char('v')
+            && !matches!(
+                self.state,
+                AppState::EditingDns | AppState::EditingMtu | AppState::ViewingLists
+            )
+        {
+            self.toggle_file_log_verbosity();
             return;
         }
 
