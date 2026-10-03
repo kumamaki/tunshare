@@ -1,18 +1,30 @@
-//! Active path-MTU discovery via DF-bit ICMP echo, bisected over packet size.
+//! Active path-MTU discovery via DF-bit ICMP echo, searched in concurrent
+//! rounds over packet size.
 //!
 //! `ext_if` in the pf rules is always a VPN tunnel, and a tunnel's interface
 //! MTU is an unreliable proxy for what the path can actually carry: OpenVPN-UDP
 //! reports `mtu 1500` but encapsulation overhead drops the true path to ~1440,
 //! so a clamp of `1500 - 40` silently black-holes full-size DF packets. This
-//! module measures the real path MTU by sending DF pings of decreasing size
-//! through the tunnel and bisecting for the largest that survives.
+//! module measures the real path MTU by sending DF pings through the tunnel —
+//! a batch of sizes per round, all in flight at once — and narrowing to the
+//! largest that survives.
 //!
-//! On any inconclusive outcome (ICMP blocked, spawn error, time budget spent)
-//! [`probe_path_mtu`] returns `None`; the caller then applies a conservative
-//! cap rather than ever trusting the inflated interface MTU again.
+//! Concurrency is what makes the search affordable: macOS `ping` has no fast
+//! "frag needed" signal, so a miss costs ~1.9 s of waiting while a hit costs
+//! ~0.15 s. Sequential probing spends the whole startup budget on a handful of
+//! misses; probing a round's sizes at once makes the round cost about one
+//! miss. Round count — not a wall clock — bounds the latency.
+//!
+//! On any inconclusive outcome (ICMP blocked, spawn error) [`probe_path_mtu`]
+//! returns `None`; the caller then applies a conservative cap rather than ever
+//! trusting the inflated interface MTU again. An unconverged search never
+//! returns the floor.
 
+use std::collections::BTreeSet;
 use std::future::Future;
-use std::time::{Duration, Instant};
+use std::time::Instant;
+
+use futures::future::join_all;
 
 use crate::system::run_cmd;
 
@@ -20,9 +32,8 @@ use crate::system::run_cmd;
 /// `M - 28` (20-byte IP header + 8-byte ICMP header).
 const ICMP_V4_OVERHEAD: u16 = 28;
 
-/// Bisection granularity. Coarse enough to cap the probe count (~6 over the
-/// 576..1500 range), fine enough that the resulting MSS is within 8 bytes of
-/// optimal. Every size we test — and every value we return — is a multiple.
+/// Search granularity. Every size we test — and every value we return — is a
+/// multiple, so the result is within 8 bytes of optimal.
 const STEP: u16 = 8;
 
 /// Lower bound we'll probe. Real internet paths never sink below this; a path
@@ -30,7 +41,7 @@ const STEP: u16 = 8;
 const FLOOR: u16 = 576;
 
 /// Upper bound we ever probe — nothing on these paths exceeds standard
-/// Ethernet, so probing above it just wastes the budget.
+/// Ethernet, so probing above it just wastes a round.
 const PMTU_CEILING: u16 = 1500;
 
 /// Conservative MTU the *caller* falls back to when the probe is inconclusive.
@@ -38,21 +49,27 @@ const PMTU_CEILING: u16 = 1500;
 pub const CONSERVATIVE_MTU: u16 = 1400;
 
 /// Per-probe reply wait (ms). A VPN round-trip can be 100ms+; leave margin so
-/// a slow-but-honest reply isn't misread as a drop.
+/// a slow-but-honest reply isn't misread as a drop. Note a miss actually costs
+/// ~1.9 s on macOS `ping` (wait plus process overhead) — that is why rounds
+/// run concurrently instead of sequentially.
 const PROBE_WAIT_MS: u16 = 800;
 
 /// Hard per-`ping`-process ceiling (s), so a wedged probe can't outlive its
 /// slot even if `-W` is somehow ignored.
 const PROBE_CEIL_S: u16 = 2;
 
-/// Consecutive misses before we believe a size is genuinely too big. macOS
-/// `ping` gives no fast "frag needed" signal and the path is non-monotonic
-/// under load, so one miss can be transient loss — retry before concluding.
-const FAIL_RETRIES: u8 = 2;
+/// Interior sizes probed per round. 576..=1496 on the STEP grid is 116
+/// points (114 strictly interior); with 7 splits round 0 leaves gaps of at
+/// most ~14 interior points, round 1 leaves ~1, and the search converges by
+/// round 3 at the latest. At ~1.9 s per round that's ~5.7 s worst case per
+/// destination, ~7.6 s with the 8.8.8.8 fallback — inside
+/// TIMEOUT_RELOAD_UPSTREAM (10 s).
+const SPLITS: u16 = 7;
 
-/// Total wall-clock budget for one discovery. Fits inside the 10s
-/// start-sharing envelope alongside the ifconfig/pfctl work.
-const TOTAL_BUDGET: Duration = Duration::from_secs(4);
+/// Concurrent pings per probed size. The path is lossy/non-monotonic under
+/// load, so a single miss can't be trusted; two in flight at once cost the
+/// same wall time as one, and any reply proves the size fits.
+const ATTEMPTS: usize = 2;
 
 /// Anycast hosts to probe, in order. Both are maximally ICMP-responsive and
 /// egress exactly like forwarded LAN→internet traffic. The first that answers
@@ -64,9 +81,9 @@ const PROBE_DESTS: &[&str] = &["1.1.1.1", "8.8.8.8"];
 enum ProbeOutcome {
     /// A reply came back at this size — it fits the path.
     Fits,
-    /// No reply within the retry budget — too big (or the path is dead).
+    /// No reply from any attempt — too big (or the path is dead).
     TooBig,
-    /// The probe couldn't run (spawn/permission error). Abort, don't retry.
+    /// The probe couldn't run (spawn/permission error). Abort the search.
     Error,
 }
 
@@ -75,19 +92,38 @@ fn snap_down(x: u16) -> u16 {
     x - (x % STEP)
 }
 
-/// Measure the path MTU of `vpn_if` by DF-ping bisection, capped by the link's
-/// reported MTU. Returns the largest surviving MTU, or `None` when the probe is
-/// inconclusive (ICMP blocked, errors, or budget exhausted before any size
-/// passed) — the caller then applies the conservative cap. Never returns an
-/// `Err`: a probe that can't run degrades to `None`, it does not abort sharing.
+/// Up to [`SPLITS`] distinct grid points strictly between `lo` and `hi`,
+/// evenly spaced across the interval (all of them when fewer exist). The
+/// k-th pick lands on interior grid index `(k+1)(p+1)/(q+1)` ∈ 1..=p, which
+/// is strictly increasing because p ≥ q. Callers pass `hi >= lo`.
+fn interior_sizes(lo: u16, hi: u16) -> Vec<u16> {
+    debug_assert!(hi >= lo);
+    let points = ((hi - lo) / STEP).saturating_sub(1);
+    let picks = points.min(SPLITS);
+    (0..picks)
+        .map(|k| lo + STEP * ((k + 1) * (points + 1) / (picks + 1)))
+        .collect()
+}
+
+/// Measure the path MTU of `vpn_if` by DF-ping search, capped by the link's
+/// reported MTU. Returns the largest surviving MTU, or `None` when the probe
+/// is inconclusive (ICMP blocked or a probe error) — the caller then applies
+/// the conservative cap. Never returns an `Err`: a probe that can't run
+/// degrades to `None`, it does not abort sharing.
 pub async fn probe_path_mtu(vpn_if: &str, link_mtu: u16) -> Option<u16> {
     let hi = link_mtu.min(PMTU_CEILING);
-    // Try each destination in turn. `bisect_path_mtu` returns `None` only when
-    // its floor gate fails (ICMP unusable for that dest) — so a `None` means
-    // "try the next host" rather than "give up".
+    // Try each destination in turn. `search_path_mtu` returns `None` whenever
+    // the path can't be measured for that host, so a `None` means "try the
+    // next destination" rather than "give up".
     for &dest in PROBE_DESTS {
         let start = Instant::now();
-        let result = bisect_path_mtu(hi, start, |size| reliable_probe(vpn_if, dest, size)).await;
+        let result = search_path_mtu(hi, |size| probe_size(vpn_if, dest, size)).await;
+        tracing::info!(
+            dest,
+            result = ?result,
+            elapsed_ms = start.elapsed().as_millis(),
+            "path MTU probe"
+        );
         if result.is_some() {
             return result;
         }
@@ -95,79 +131,66 @@ pub async fn probe_path_mtu(vpn_if: &str, link_mtu: u16) -> Option<u16> {
     None
 }
 
-/// Pure, testable bisection core. `probe` answers "does a packet of this total
+/// Pure, testable search core. `probe` answers "does a packet of this total
 /// IPv4 size survive the path?"; it's injected so unit tests can feed a
 /// synthetic true-path-MTU with no network.
 ///
-/// Returns `None` iff the floor gate fails (the smallest probe didn't survive →
-/// ICMP unusable). Otherwise returns the best known-good size: the converged
-/// path MTU, or — if the time budget runs out mid-search — the largest size
-/// confirmed so far (never below [`FLOOR`]).
-async fn bisect_path_mtu<F, Fut>(hi: u16, start: Instant, probe: F) -> Option<u16>
+/// Round 0 probes [`FLOOR`], the snapped ceiling, and [`SPLITS`] interior
+/// points concurrently; later rounds probe the interior of the narrowing
+/// window. Returns `None` when the floor doesn't fit (ICMP unusable) or any
+/// probe errors — an unconverged search never reports the floor as the MTU.
+async fn search_path_mtu<F, Fut>(hi: u16, probe: F) -> Option<u16>
 where
     F: Fn(u16) -> Fut,
     Fut: Future<Output = ProbeOutcome>,
 {
-    // Floor gate: the smallest probe must survive, else ICMP is unusable here.
-    if probe(FLOOR).await != ProbeOutcome::Fits {
-        return None;
-    }
-
-    let hi = snap_down(hi);
-    if hi <= FLOOR {
-        return Some(FLOOR);
-    }
-    // If the interface-capped ceiling already passes, the link isn't lying —
-    // no clamp reduction needed.
-    if probe(hi).await == ProbeOutcome::Fits {
-        return Some(hi);
-    }
-
-    // Binary search the largest surviving size on the STEP grid. `lo` is the
-    // best known-good (floor passed), `hi` the smallest known-too-big.
+    let hi = snap_down(hi).max(FLOOR);
     let mut lo = FLOOR;
-    let mut hi = hi;
-    while hi - lo > STEP {
-        if start.elapsed() >= TOTAL_BUDGET {
-            break; // out of time — return the best size confirmed so far
+    // Sizes seen to miss, kept so `bad` can be recomputed as the smallest
+    // miss above `lo` — the path can be non-monotonic, so a larger fit wins
+    // and stale misses below it stop mattering.
+    let mut misses = BTreeSet::new();
+
+    let mut sizes = interior_sizes(FLOOR, hi);
+    sizes.push(FLOOR);
+    if hi > FLOOR {
+        sizes.push(hi);
+    }
+    loop {
+        let outcomes = join_all(sizes.iter().map(|&size| probe(size))).await;
+        for (&size, outcome) in sizes.iter().zip(outcomes) {
+            match outcome {
+                ProbeOutcome::Fits => lo = lo.max(size),
+                ProbeOutcome::TooBig => {
+                    misses.insert(size);
+                }
+                ProbeOutcome::Error => return None,
+            }
         }
-        let mid = snap_down(lo + (hi - lo) / 2).clamp(lo + STEP, hi - STEP);
-        match probe(mid).await {
-            ProbeOutcome::Fits => lo = mid,
-            ProbeOutcome::TooBig => hi = mid,
-            ProbeOutcome::Error => break, // unusable mid-search — take best-good
+        tracing::debug!(sizes = ?sizes, lo, misses = ?misses, "pmtu round");
+        // Floor gate: the smallest probe must survive, else ICMP is unusable.
+        if misses.contains(&FLOOR) {
+            return None;
+        }
+        match misses.range(lo + 1..).next() {
+            Some(&bad) if bad - lo > STEP => sizes = interior_sizes(lo, bad),
+            _ => return Some(lo),
         }
     }
-    Some(lo)
 }
 
-/// One size determination with retry-on-failure: a `Fits` is trustworthy and
-/// returns immediately, but a `TooBig` is only believed after [`FAIL_RETRIES`]
-/// consecutive misses (the path is lossy/non-monotonic under load). An `Error`
-/// aborts the retry loop — a probe that can't spawn won't spawn on retry.
-async fn with_retries<F, Fut>(once: F) -> ProbeOutcome
-where
-    F: Fn() -> Fut,
-    Fut: Future<Output = ProbeOutcome>,
-{
-    for _ in 0..=FAIL_RETRIES {
-        match once().await {
-            ProbeOutcome::Fits => return ProbeOutcome::Fits,
-            ProbeOutcome::Error => return ProbeOutcome::Error,
-            ProbeOutcome::TooBig => {}
-        }
+/// One size determination: [`ATTEMPTS`] pings in flight at once. Any reply
+/// means the size fits — a hit is trustworthy even beside a transient drop.
+/// Only when all miss do we believe `TooBig`; any spawn/run error aborts.
+async fn probe_size(vpn_if: &str, dest: &'static str, size: u16) -> ProbeOutcome {
+    let outcomes = join_all((0..ATTEMPTS).map(|_| ping_once(vpn_if, dest, size))).await;
+    if outcomes.contains(&ProbeOutcome::Fits) {
+        return ProbeOutcome::Fits;
+    }
+    if outcomes.contains(&ProbeOutcome::Error) {
+        return ProbeOutcome::Error;
     }
     ProbeOutcome::TooBig
-}
-
-/// Network predicate for the bisection: does a DF packet of total size `size`
-/// reach `dest` through `vpn_if`? Wraps [`ping_once`] in the retry policy.
-fn reliable_probe<'a>(
-    vpn_if: &'a str,
-    dest: &'static str,
-    size: u16,
-) -> impl Future<Output = ProbeOutcome> + 'a {
-    with_retries(move || ping_once(vpn_if, dest, size))
 }
 
 /// Send one DF-bit ICMP echo of total IPv4 size `size` to `dest`, bound to
@@ -203,110 +226,107 @@ async fn ping_once(vpn_if: &str, dest: &str, size: u16) -> ProbeOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use futures::future::{FutureExt, LocalBoxFuture};
+
+    /// Counts the concurrent batches a `join_all`-driven search issues. The
+    /// probe under test yields once per call, so every call in a round is
+    /// pending before any completes; a batch is closed when the last
+    /// in-flight call finishes.
+    struct Rounds {
+        in_flight: usize,
+        current: usize,
+        batches: Vec<usize>,
+    }
 
     /// A synthetic path with a hard MTU at `true_mtu`: anything ≤ it fits.
-    fn synthetic(true_mtu: u16) -> impl Fn(u16) -> std::future::Ready<ProbeOutcome> {
-        move |size| {
-            std::future::ready(if size <= true_mtu {
-                ProbeOutcome::Fits
-            } else {
-                ProbeOutcome::TooBig
-            })
+    /// Returns the probe plus a handle to the recorded batch sizes.
+    fn synthetic(
+        true_mtu: u16,
+    ) -> (
+        impl Fn(u16) -> LocalBoxFuture<'static, ProbeOutcome>,
+        Rc<RefCell<Rounds>>,
+    ) {
+        let rounds = Rc::new(RefCell::new(Rounds {
+            in_flight: 0,
+            current: 0,
+            batches: Vec::new(),
+        }));
+        let state = Rc::clone(&rounds);
+        let probe = move |size: u16| {
+            let state = Rc::clone(&state);
+            async move {
+                {
+                    let mut rounds = state.borrow_mut();
+                    rounds.in_flight += 1;
+                    rounds.current += 1;
+                }
+                tokio::task::yield_now().await;
+                let mut rounds = state.borrow_mut();
+                rounds.in_flight -= 1;
+                if rounds.in_flight == 0 {
+                    let batch = rounds.current;
+                    rounds.batches.push(batch);
+                    rounds.current = 0;
+                }
+                if size <= true_mtu {
+                    ProbeOutcome::Fits
+                } else {
+                    ProbeOutcome::TooBig
+                }
+            }
+            .boxed_local()
+        };
+        (probe, rounds)
+    }
+
+    #[tokio::test]
+    async fn converges_to_largest_grid_value_within_round_bound() {
+        // Every true MTU on the grid: exact hit within 3 rounds.
+        for true_mtu in (FLOOR..PMTU_CEILING).step_by(usize::from(STEP)) {
+            let (probe, rounds) = synthetic(true_mtu);
+            assert_eq!(search_path_mtu(1500, probe).await, Some(true_mtu));
+            assert!(
+                rounds.borrow().batches.len() <= 3,
+                "true_mtu {true_mtu} took {} rounds: {:?}",
+                rounds.borrow().batches.len(),
+                rounds.borrow().batches
+            );
         }
-    }
 
-    #[tokio::test]
-    async fn converges_to_largest_grid_value_at_or_below_true_mtu() {
-        // 1440 is on the STEP grid → exact.
-        let r = bisect_path_mtu(1500, Instant::now(), synthetic(1440)).await;
-        assert_eq!(r, Some(1440));
+        // Off-grid true MTU → largest grid size at or below it.
+        let (probe, rounds) = synthetic(1443);
+        assert_eq!(search_path_mtu(1500, probe).await, Some(1440));
+        assert!(rounds.borrow().batches.len() <= 3);
 
-        // 1443 is off-grid → largest multiple of STEP at or below it.
-        let r = bisect_path_mtu(1500, Instant::now(), synthetic(1443)).await;
-        assert_eq!(r, Some(1440));
-    }
-
-    #[tokio::test]
-    async fn honest_ceiling_returns_without_reducing() {
-        // The link can carry its full (snapped) MTU — no clamp reduction.
-        let r = bisect_path_mtu(1500, Instant::now(), synthetic(1500)).await;
-        assert_eq!(r, Some(snap_down(1500)));
+        // Link MTU caps the search even when the path could carry more.
+        let (probe, rounds) = synthetic(2000);
+        assert_eq!(search_path_mtu(1280, probe).await, Some(1280));
+        assert!(rounds.borrow().batches.len() <= 3);
     }
 
     #[tokio::test]
     async fn floor_blocked_returns_none() {
         // Nothing survives, not even the floor → ICMP unusable.
-        let r = bisect_path_mtu(1500, Instant::now(), |_| {
-            std::future::ready(ProbeOutcome::TooBig)
-        })
-        .await;
-        assert_eq!(r, None);
+        let result = search_path_mtu(1500, |_| std::future::ready(ProbeOutcome::TooBig)).await;
+        assert_eq!(result, None);
     }
 
     #[tokio::test]
-    async fn probe_error_at_floor_returns_none() {
-        let r = bisect_path_mtu(1500, Instant::now(), |_| {
-            std::future::ready(ProbeOutcome::Error)
-        })
-        .await;
-        assert_eq!(r, None);
-    }
-
-    #[tokio::test]
-    async fn link_mtu_caps_the_search() {
-        // Path could carry more, but the link tops out at 1280.
-        let r = bisect_path_mtu(1280, Instant::now(), synthetic(2000)).await;
-        assert_eq!(r, Some(snap_down(1280)));
-    }
-
-    #[tokio::test]
-    async fn budget_exceeded_mid_search_returns_best_known_good() {
-        // Floor passes and the ceiling fails, but the clock is already spent —
-        // we must return the best confirmed size (the floor), never None.
-        let past = Instant::now() - TOTAL_BUDGET - Duration::from_secs(1);
-        let r = bisect_path_mtu(1500, past, synthetic(1440)).await;
-        assert_eq!(r, Some(FLOOR));
-    }
-
-    #[tokio::test]
-    async fn with_retries_trusts_a_late_success() {
-        // First attempt is transient loss, second is a real reply.
-        let calls = AtomicU8::new(0);
-        let outcome = with_retries(|| {
-            let n = calls.fetch_add(1, Ordering::SeqCst);
-            std::future::ready(if n == 0 {
-                ProbeOutcome::TooBig
-            } else {
-                ProbeOutcome::Fits
+    async fn error_mid_search_returns_none_not_floor() {
+        // The floor fits but an interior size errors: the search is
+        // unconverged and must report None (→ conservative cap), never the
+        // floor. 1032 is one of round 0's interior sizes.
+        let result = search_path_mtu(1500, |size| {
+            std::future::ready(match size {
+                1032 => ProbeOutcome::Error,
+                size if size <= 1440 => ProbeOutcome::Fits,
+                _ => ProbeOutcome::TooBig,
             })
         })
         .await;
-        assert_eq!(outcome, ProbeOutcome::Fits);
-    }
-
-    #[tokio::test]
-    async fn with_retries_concludes_too_big_only_after_all_misses() {
-        let calls = AtomicU8::new(0);
-        let outcome = with_retries(|| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            std::future::ready(ProbeOutcome::TooBig)
-        })
-        .await;
-        assert_eq!(outcome, ProbeOutcome::TooBig);
-        // 1 initial attempt + FAIL_RETRIES.
-        assert_eq!(calls.load(Ordering::SeqCst), 1 + FAIL_RETRIES);
-    }
-
-    #[tokio::test]
-    async fn with_retries_aborts_on_error() {
-        let calls = AtomicU8::new(0);
-        let outcome = with_retries(|| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            std::future::ready(ProbeOutcome::Error)
-        })
-        .await;
-        assert_eq!(outcome, ProbeOutcome::Error);
-        assert_eq!(calls.load(Ordering::SeqCst), 1); // no retry on error
+        assert_eq!(result, None);
     }
 }

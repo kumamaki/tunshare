@@ -45,6 +45,12 @@ impl ActiveUpstream {
     pub async fn detect(name: String, policy: LanMtu) -> Result<Self> {
         let link_mtu = read_mtu(&name).await?;
         let effective_mtu = Self::resolve_effective(&name, link_mtu, policy).await;
+        tracing::info!(
+            upstream = %name,
+            link_mtu,
+            effective_mtu,
+            "upstream resolved"
+        );
         Ok(Self {
             name,
             link_mtu,
@@ -54,7 +60,7 @@ impl ActiveUpstream {
 
     /// Resolve the effective MTU that the MSS clamp derives from. `Auto`
     /// measures the real path MTU and, when the probe is inconclusive (ICMP
-    /// blocked, errors, budget spent), falls back to `min(link_mtu,
+    /// blocked or a probe error), falls back to `min(link_mtu,
     /// CONSERVATIVE_MTU)` — never the inflated `link_mtu`. `Fixed(n)` trusts
     /// the user's value outright and skips the probe.
     async fn resolve_effective(name: &str, link_mtu: u16, policy: LanMtu) -> u16 {
