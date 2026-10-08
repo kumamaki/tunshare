@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ResolverConfig};
+use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ResolverConfig, ResolverOpts};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::net::{DnsError, NetError, NoRecords};
 use hickory_resolver::proto::op::{Message, MessageType, OpCode, ResponseCode};
@@ -19,7 +19,8 @@ use hickory_resolver::proto::serialize::binary::{BinDecodable, BinEncodable};
 use hickory_resolver::Resolver;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
-use tokio::sync::{watch, RwLock};
+use tokio::sync::{watch, RwLock, Semaphore};
+use tokio::task::JoinSet;
 use tokio::time::interval;
 
 use crate::error::{Result, TunshareError};
@@ -32,6 +33,9 @@ use crate::system::WanUplink;
 const BYPASS_TTL: Duration = Duration::from_secs(3600);
 const EVICT_TICK: Duration = Duration::from_secs(60);
 const UDP_BUF: usize = 4096;
+/// One lost reply must not occupy every slot the house is using.
+const IN_FLIGHT_LOOKUPS: usize = 32;
+const VPN_LOOKUP_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Live matching state, swapped on toggle/refresh without rebinding :53.
 #[derive(Clone, Default)]
@@ -168,10 +172,16 @@ fn resolver_config(servers: &[String]) -> ResolverConfig {
 fn build_vpn_resolver(servers: &[String]) -> Result<Resolver<TokioRuntimeProvider>> {
     let mut builder =
         Resolver::builder_with_config(resolver_config(servers), TokioRuntimeProvider::default());
-    builder.options_mut().ndots = 0;
+    apply_vpn_lookup_bounds(builder.options_mut());
     builder
         .build()
         .map_err(|error| TunshareError::Resolver(error.to_string()))
+}
+
+fn apply_vpn_lookup_bounds(options: &mut ResolverOpts) {
+    options.ndots = 0;
+    options.timeout = VPN_LOOKUP_TIMEOUT;
+    options.attempts = 1;
 }
 
 fn build_wan_resolver(wan: &WanUplink) -> Result<Resolver<BoundIfProvider>> {
@@ -188,28 +198,50 @@ fn build_wan_resolver(wan: &WanUplink) -> Result<Resolver<BoundIfProvider>> {
 
 async fn udp_loop(socket: UdpSocket, inner: Arc<ServerInner>, mut shutdown: watch::Receiver<bool>) {
     let mut buf = [0u8; UDP_BUF];
+    // A lookup that has not finished must not stop the next read. One lost
+    // reply used to fill the socket, and every shared device timed out.
+    let socket = Arc::new(socket);
+    let slots = Arc::new(Semaphore::new(IN_FLIGHT_LOOKUPS));
+    let mut in_flight = JoinSet::new();
     loop {
+        while in_flight.try_join_next().is_some() {}
         tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
+                    in_flight.abort_all();
                     break;
                 }
             }
             result = socket.recv_from(&mut buf) => {
                 let Ok((len, from)) = result else { continue };
                 let bytes = buf[..len].to_vec();
+                let permit = tokio::select! {
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() {
+                            in_flight.abort_all();
+                            break;
+                        }
+                        continue;
+                    }
+                    result = slots.clone().acquire_owned() => result,
+                };
+                let Ok(permit) = permit else {
+                    in_flight.abort_all();
+                    break;
+                };
                 let inner = inner.clone();
-                let socket_addr = socket.local_addr().ok();
-                // Reply from the same socket so the source is still LAN:53.
-                match handle_query(&inner, &bytes).await {
-                    Ok(response) => {
-                        let _ = socket.send_to(&response, from).await;
+                let reply_socket = Arc::clone(&socket);
+                in_flight.spawn(async move {
+                    let _permit = permit;
+                    match handle_query(&inner, &bytes).await {
+                        Ok(response) => {
+                            let _ = reply_socket.send_to(&response, from).await;
+                        }
+                        Err(error) => {
+                            tracing::debug!("[Resolver] query from <{from}> failed: {error}");
+                        }
                     }
-                    Err(error) => {
-                        tracing::debug!("[Resolver] query from <{from}> failed: {error}");
-                        let _ = socket_addr;
-                    }
-                }
+                });
             }
         }
     }
@@ -464,7 +496,8 @@ mod tests {
     use super::*;
     use crate::system::lists::parse_list_body;
     use hickory_resolver::proto::op::Query;
-    use hickory_resolver::proto::rr::{rdata::SOA, Name};
+    use hickory_resolver::proto::rr::rdata::{A, SOA};
+    use hickory_resolver::proto::rr::Name;
     use std::collections::HashSet;
     use std::str::FromStr;
 
@@ -586,5 +619,116 @@ mod tests {
             assert!(response.answers.is_empty());
             assert!(response.authorities.is_empty());
         }
+    }
+
+    fn a_record(request: &Message, address: Ipv4Addr) -> Vec<u8> {
+        let mut response = Message::response(request.metadata.id, OpCode::Query);
+        response.metadata.recursion_desired = request.metadata.recursion_desired;
+        response.metadata.recursion_available = true;
+        response.queries = request.queries.clone();
+        let name = request.queries[0].name().clone();
+        response.answers = vec![Record::from_rdata(name, 60, RData::A(A(address)))];
+        response.to_bytes().expect("encode answer")
+    }
+
+    fn resolver_at(addr: SocketAddr) -> Resolver<TokioRuntimeProvider> {
+        let mut connection = ConnectionConfig::udp();
+        connection.port = addr.port();
+        let mut config = ResolverConfig::default();
+        config.name_servers = vec![NameServerConfig::new(addr.ip(), true, vec![connection])];
+        let mut builder = Resolver::builder_with_config(config, TokioRuntimeProvider::default());
+        apply_vpn_lookup_bounds(builder.options_mut());
+        builder.build().expect("resolver")
+    }
+
+    /// The VPN lookup timeout is 1s. A serial receive loop cannot answer the
+    /// second name before that, because it is still waiting on the first.
+    #[tokio::test]
+    async fn held_lookup_does_not_block_the_next_query() {
+        let upstream = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("upstream"));
+        let upstream_addr = upstream.local_addr().expect("upstream addr");
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let mut seen_tx = Some(seen_tx);
+            let mut release_rx = Some(release_rx);
+            let mut buf = [0u8; UDP_BUF];
+            loop {
+                let Ok((len, from)) = upstream.recv_from(&mut buf).await else {
+                    return;
+                };
+                let Ok(request) = Message::from_bytes(&buf[..len]) else {
+                    continue;
+                };
+                let held = request
+                    .queries
+                    .first()
+                    .is_some_and(|query| query.name().to_ascii().starts_with("held."));
+                if held {
+                    if let Some(seen_tx) = seen_tx.take() {
+                        let _ = seen_tx.send(());
+                    }
+                    let Some(release_rx) = release_rx.take() else {
+                        continue;
+                    };
+                    let upstream = Arc::clone(&upstream);
+                    let response = a_record(&request, Ipv4Addr::new(203, 0, 113, 1));
+                    tokio::spawn(async move {
+                        let _ = release_rx.await;
+                        let _ = upstream.send_to(&response, from).await;
+                    });
+                    continue;
+                }
+                let response = a_record(&request, Ipv4Addr::new(203, 0, 113, 2));
+                let _ = upstream.send_to(&response, from).await;
+            }
+        });
+
+        let listen = UdpSocket::bind("127.0.0.1:0").await.expect("listen");
+        let listen_addr = listen.local_addr().expect("listen addr");
+        let inner = Arc::new(ServerInner {
+            lists: Arc::new(RwLock::new(ResolverLists::default())),
+            vpn_upstream: resolver_at(upstream_addr),
+            wan_upstream: Arc::new(std::sync::RwLock::new(None)),
+            bypass: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            blocked_queries: Arc::new(AtomicU64::new(0)),
+        });
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        tokio::spawn(udp_loop(listen, inner, shutdown_rx));
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.expect("client");
+        let held = query_message("held.example.com.", RecordType::A)
+            .to_bytes()
+            .expect("held query");
+        client.send_to(&held, listen_addr).await.expect("send held");
+        seen_rx.await.expect("upstream saw the held query");
+
+        let next = query_message("next.example.com.", RecordType::A)
+            .to_bytes()
+            .expect("next query");
+        client.send_to(&next, listen_addr).await.expect("send next");
+        let mut buf = [0u8; UDP_BUF];
+        let (len, _) = tokio::time::timeout(Duration::from_millis(400), client.recv_from(&mut buf))
+            .await
+            .expect("second query answered while the first lookup is still held")
+            .expect("recv");
+        let response = Message::from_bytes(&buf[..len]).expect("response");
+        let name = response
+            .queries
+            .first()
+            .expect("question")
+            .name()
+            .to_ascii();
+        assert!(
+            name.starts_with("next."),
+            "answered <{name}> while held.example.com was still outstanding"
+        );
+        assert!(matches!(
+            response.answers.first().map(|record| &record.data),
+            Some(RData::A(address)) if address.0 == Ipv4Addr::new(203, 0, 113, 2)
+        ));
+
+        let _ = release_tx.send(());
+        let _ = shutdown_tx.send(true);
     }
 }
