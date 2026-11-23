@@ -9,6 +9,7 @@ pub mod lists;
 pub mod natpmp;
 pub mod network;
 pub mod pmtu;
+pub mod proxy_tun;
 pub mod resolver;
 pub mod sysctl;
 pub mod traffic;
@@ -24,7 +25,11 @@ pub use network::{
     read_mtu, same_ipv4_network, InterfaceInfo, WanDetect, WanUplink,
 };
 pub use pmtu::{probe_path_mtu, CONSERVATIVE_MTU};
-pub use resolver::{DnsServer, ResolverLists};
+pub use proxy_tun::{
+    detect_socks_endpoints, parse_endpoint, sentinel_interface, ProxyTun, SocksEndpoint,
+    PROXY_SENTINEL_NAME, PROXY_TUN_IFACE,
+};
+pub use resolver::{DnsServer, ResolverLists, VpnTransport, VpnUpstream};
 pub use sysctl::IpForwarding;
 pub use traffic::{read_interface_bytes, InterfaceBytes};
 

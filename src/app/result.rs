@@ -7,7 +7,10 @@ use std::time::Instant;
 use crate::doctor::{CheckStatus, CheckSummary};
 use crate::error::Result;
 use crate::health::{HealthStatus, VpnDropStrategy};
-use crate::system::{DnsServer, Firewall, InterfaceInfo, IpForwarding, NatPmpServer, WanDetect};
+use crate::system::{
+    sentinel_interface, DnsServer, Firewall, InterfaceInfo, IpForwarding, NatPmpServer, ProxyTun,
+    SocksEndpoint, VpnTransport, VpnUpstream, WanDetect, PROXY_SENTINEL_NAME,
+};
 
 use super::async_ops::{
     AsyncOpResult, DebugInfo, PendingOp, HEALTH_CHECK_INTERVAL, HEALTH_RECHECK_DEGRADED,
@@ -33,6 +36,8 @@ impl App {
                 vpn_servers,
                 system_servers,
             } => self.on_dns_discovered(vpn_servers, system_servers),
+            AsyncOpResult::ProxiesDetected { result } => self.on_proxies_detected(result),
+            AsyncOpResult::ProxyTunStarted { result } => self.on_proxy_tun_started(result),
             AsyncOpResult::SharingStarted {
                 result,
                 wan,
@@ -106,6 +111,8 @@ impl App {
                 // Traffic samples run outside the pending-op system too.
                 | (AsyncOpResult::TrafficSample { .. }, _)
                 | (AsyncOpResult::InterfacesDetected { .. }, Some(PendingOp::DetectingInterfaces))
+                | (AsyncOpResult::ProxiesDetected { .. }, Some(PendingOp::DetectingProxies))
+                | (AsyncOpResult::ProxyTunStarted { .. }, Some(PendingOp::StartingProxyTun))
                 | (AsyncOpResult::DnsDiscovered { .. }, Some(PendingOp::DiscoveringDns))
                 | (AsyncOpResult::DhcpStarted { .. }, Some(PendingOp::StartingDhcp))
                 | (AsyncOpResult::NatPmpStarted { .. }, Some(PendingOp::StartingNatPmp))
@@ -153,6 +160,9 @@ impl App {
 
         match op {
             PendingOp::DetectingInterfaces => self.state = AppState::Menu,
+            PendingOp::DetectingProxies | PendingOp::StartingProxyTun => {
+                self.state = AppState::SelectingVpn;
+            }
             PendingOp::DiscoveringDns => self.state = AppState::SelectingVpn,
             PendingOp::StartingSharing
             | PendingOp::StartingDhcp
@@ -174,6 +184,51 @@ impl App {
             // Reload runs to completion; result restores firewall ownership.
             PendingOp::ReloadingUpstream | PendingOp::ReloadingFirewall => {}
             PendingOp::RefreshingLists | PendingOp::DetectingWan => {}
+        }
+    }
+
+    /// Handlers per result variant — see `async_ops` for the spawners.
+    fn on_proxies_detected(&mut self, result: Result<Vec<SocksEndpoint>>) {
+        self.clear_pending_op();
+        match result {
+            Ok(endpoints) => {
+                self.log_info(format!("Found {} local SOCKS endpoint(s)", endpoints.len()));
+                self.proxy_endpoints = endpoints;
+                self.selected_proxy = Some(0);
+                self.state = AppState::SelectingProxy;
+            }
+            Err(e) => {
+                self.log_error(format!("SOCKS probe failed: {e}"));
+                self.proxy_endpoints.clear();
+                // Still offer the custom-input screen — detection failing
+                // doesn't mean the user can't type a port.
+                self.selected_proxy = Some(0);
+                self.state = AppState::SelectingProxy;
+            }
+        }
+    }
+
+    fn on_proxy_tun_started(&mut self, result: Result<ProxyTun>) {
+        self.clear_pending_op();
+        match result {
+            Ok(tun) => {
+                let iface = tun.interface_info();
+                let name = iface.name.clone();
+                self.log_success(format!("Proxy TUN up on {name}"));
+                self.proxy_tun = Some(tun);
+                // Swap the sentinel row for the real interface so the rest
+                // of the flow (DNS discovery, LAN pick, sharing) sees a
+                // normal utun.
+                self.vpn_interfaces
+                    .retain(|v| v.name != PROXY_SENTINEL_NAME);
+                self.vpn_interfaces.push(iface);
+                self.selected_vpn = Some(self.vpn_interfaces.len() - 1);
+                self.discover_dns_async(name);
+            }
+            Err(e) => {
+                self.log_error(format!("Proxy TUN failed: {e}"));
+                self.state = AppState::SelectingProxy;
+            }
         }
     }
 
@@ -201,6 +256,13 @@ impl App {
                 self.vpn_interfaces.clear();
             }
         }
+
+        // A local SOCKS proxy is always a candidate uplink — even with no
+        // real VPN connected — so the picker always offers it alongside the
+        // detected utuns.
+        self.vpn_interfaces
+            .retain(|v| v.name != PROXY_SENTINEL_NAME);
+        self.vpn_interfaces.push(sentinel_interface());
 
         match lan {
             Ok(interfaces) => {
@@ -534,6 +596,32 @@ impl App {
                     upstream.effective_mtu,
                     upstream.mss_v4()
                 ));
+                let vpn_servers = self.dns.vpn_upstreams();
+                let transport = if self
+                    .proxy_tun
+                    .as_ref()
+                    .is_some_and(|tun| tun.interface_info().name == upstream.name)
+                {
+                    VpnTransport::TcpOnly
+                } else {
+                    VpnTransport::UdpAndTcp
+                };
+                let rebind_err =
+                    self.session
+                        .as_ref()
+                        .and_then(|s| s.dns_server())
+                        .and_then(|server| {
+                            server
+                                .attach_vpn(&VpnUpstream {
+                                    iface: upstream.name.clone(),
+                                    servers: vpn_servers,
+                                    transport,
+                                })
+                                .err()
+                        });
+                if let Some(error) = rebind_err {
+                    self.log_warning(format!("VPN DNS rebind failed: {error}"));
+                }
                 if let Some(ref mut session) = self.session {
                     session.upstream = upstream;
                     // Recovery from a swap counts as Healthy — the prior
@@ -612,6 +700,8 @@ impl App {
         }
 
         self.session = None;
+        // Kill the managed sing-box child — sharing is over, so is its tun.
+        self.proxy_tun = None;
         self.next_health_check = None;
         self.next_traffic_sample = None;
         self.dns.vpn_servers.clear();
@@ -861,10 +951,14 @@ mod tests {
     }
 
     #[test]
-    fn pre_flight_blocks_when_only_vpn_missing() {
+    fn proxy_row_offered_when_no_vpn_connected() {
+        // With no real VPN the picker still opens: the local-proxy sentinel
+        // is itself a candidate uplink.
         let mut app = App::new();
         app.on_interfaces_detected(Ok(vec![]), Ok(vec![make_iface("en0")]));
-        assert_eq!(app.state, AppState::PreflightBlocked);
+        assert_eq!(app.state, AppState::SelectingVpn);
+        assert_eq!(app.vpn_interfaces.len(), 1);
+        assert_eq!(app.vpn_interfaces[0].name, PROXY_SENTINEL_NAME);
     }
 
     #[test]

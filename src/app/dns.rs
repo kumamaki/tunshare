@@ -12,6 +12,10 @@ use super::App;
 /// and its queries still ride the active VPN via our NAT (so no leak).
 pub const STABLE_DEFAULT_DNS: &str = "1.1.1.1";
 
+/// Secondary public DNS for sequential failover when using default or built-in
+/// public presets over the VPN tunnel.
+pub const FALLBACK_DEFAULT_DNS: &str = "8.8.8.8";
+
 /// A DNS preset entry.
 #[derive(Debug, Clone)]
 pub struct DnsPreset {
@@ -103,6 +107,29 @@ impl DnsConfig {
         }
     }
 
+    /// Ordered upstream resolvers for the VPN-path Hickory pool.
+    ///
+    /// Default and built-in public presets receive a distinct secondary public
+    /// resolver for sequential failover. Arbitrary custom IPs stay single-server
+    /// so split-horizon private resolvers never spill queries to a public IP.
+    pub fn vpn_upstreams(&self) -> Vec<String> {
+        match self.custom.as_deref() {
+            None => vec![
+                STABLE_DEFAULT_DNS.to_string(),
+                FALLBACK_DEFAULT_DNS.to_string(),
+            ],
+            Some(custom) if DNS_PRESETS.iter().any(|preset| preset.ip == custom) => {
+                let fallback = if custom == FALLBACK_DEFAULT_DNS {
+                    STABLE_DEFAULT_DNS
+                } else {
+                    FALLBACK_DEFAULT_DNS
+                };
+                vec![custom.to_string(), fallback.to_string()]
+            }
+            Some(custom) => vec![custom.to_string()],
+        }
+    }
+
     /// Get the source label for the current DNS.
     pub fn source(&self) -> &'static str {
         if self.custom.is_some() {
@@ -183,5 +210,21 @@ mod tests {
         assert_eq!(app.dns_history_idx(2 + preset_count), Some(1));
         assert_eq!(app.dns_custom_input_idx(), 3 + preset_count);
         assert_eq!(app.dns_history_idx(app.dns_custom_input_idx()), None);
+    }
+
+    #[test]
+    fn vpn_upstreams_pairs_presets_and_isolates_custom_ips() {
+        let cases: &[(Option<&str>, &[&str])] = &[
+            (None, &["1.1.1.1", "8.8.8.8"]),
+            (Some("1.1.1.1"), &["1.1.1.1", "8.8.8.8"]),
+            (Some("8.8.8.8"), &["8.8.8.8", "1.1.1.1"]),
+            (Some("9.9.9.9"), &["9.9.9.9", "8.8.8.8"]),
+            (Some("10.255.0.1"), &["10.255.0.1"]),
+        ];
+        for (custom, expected) in cases {
+            let cfg = DnsConfig::new(custom.map(str::to_string), Vec::new());
+            let expected: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(cfg.vpn_upstreams(), expected, "custom={custom:?}");
+        }
     }
 }

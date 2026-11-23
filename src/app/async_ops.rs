@@ -3,7 +3,7 @@
 //! place we hand state out to tokio tasks — result handling lives in
 //! `super::result`.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use tokio::time::timeout;
@@ -12,10 +12,11 @@ use crate::doctor::{self, CheckResult};
 use crate::error::{Result, TunshareError};
 use crate::health::{self, HealthStatus};
 use crate::system::{
-    brew::find_brew, detect_lan_interfaces, detect_vpn_interfaces, detect_wan_uplink,
-    discover_vpn_dns, dns::get_default_dns, load_list, read_interface_bytes, BypassConfig,
-    DhcpServer, DnsServer, Firewall, InterfaceBytes, InterfaceInfo, IpForwarding, NatPmpServer,
-    ResolverLists, WanDetect, WanUplink,
+    brew::find_brew, detect_lan_interfaces, detect_socks_endpoints, detect_vpn_interfaces,
+    detect_wan_uplink, discover_vpn_dns, dns::get_default_dns, load_list, read_interface_bytes,
+    BypassConfig, DhcpServer, DnsServer, Firewall, InterfaceBytes, InterfaceInfo, IpForwarding,
+    NatPmpServer, ProxyTun, ResolverLists, SocksEndpoint, VpnTransport, VpnUpstream, WanDetect,
+    WanUplink, PROXY_TUN_IFACE,
 };
 
 use super::App;
@@ -27,6 +28,10 @@ use super::App;
 pub(super) const TIMEOUT_RELOAD_UPSTREAM: Duration = Duration::from_secs(10);
 pub(super) const TIMEOUT_INTERFACES: Duration = Duration::from_secs(10);
 pub(super) const TIMEOUT_DNS: Duration = Duration::from_secs(5);
+/// lsof + parallel SOCKS probes; generous for many listeners.
+pub(super) const TIMEOUT_PROXIES: Duration = Duration::from_secs(10);
+/// sing-box spawn + utun come-up wait (the inner poll has its own bound).
+pub(super) const TIMEOUT_PROXY_TUN: Duration = Duration::from_secs(15);
 pub(super) const TIMEOUT_START_SHARING: Duration = Duration::from_secs(15);
 pub(super) const TIMEOUT_START_RESOLVER: Duration = Duration::from_secs(90);
 pub(super) const TIMEOUT_LISTS: Duration = Duration::from_secs(90);
@@ -74,6 +79,12 @@ pub enum AsyncOpResult {
     DnsDiscovered {
         vpn_servers: Result<Vec<String>>,
         system_servers: Result<Vec<String>>,
+    },
+    ProxiesDetected {
+        result: Result<Vec<SocksEndpoint>>,
+    },
+    ProxyTunStarted {
+        result: Result<ProxyTun>,
     },
     SharingStarted {
         /// On success: the upstream we resolved (name + link MTU + effective
@@ -164,6 +175,8 @@ pub enum AsyncOpResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PendingOp {
     DetectingInterfaces,
+    DetectingProxies,
+    StartingProxyTun,
     DiscoveringDns,
     StartingSharing,
     StartingDhcp,
@@ -184,6 +197,8 @@ impl PendingOp {
     pub fn display(&self) -> &'static str {
         match self {
             PendingOp::DetectingInterfaces => "Detecting interfaces...",
+            PendingOp::DetectingProxies => "Probing local SOCKS listeners...",
+            PendingOp::StartingProxyTun => "Creating proxy TUN via sing-box...",
             PendingOp::DiscoveringDns => "Discovering DNS...",
             PendingOp::StartingSharing => "Starting VPN sharing...",
             PendingOp::StartingDhcp => "Starting DHCP server...",
@@ -271,6 +286,42 @@ impl App {
                 vpn_servers,
                 system_servers,
             });
+        });
+    }
+
+    /// Probe local TCP listeners for SOCKS5 endpoints (the proxy-TUN picker).
+    pub(super) fn detect_proxies_async(&mut self) {
+        if self.pending_op.is_some() {
+            return;
+        }
+
+        self.log_info("Probing local SOCKS listeners...");
+        self.set_pending_op(PendingOp::DetectingProxies);
+
+        let tx = self.op_tx.clone();
+        tokio::spawn(async move {
+            let result = timeout(TIMEOUT_PROXIES, detect_socks_endpoints())
+                .await
+                .unwrap_or_else(|_| Err(timeout_err("detect_socks_endpoints")));
+            let _ = tx.send(AsyncOpResult::ProxiesDetected { result });
+        });
+    }
+
+    /// Spawn the managed sing-box that wraps `endpoint` in `utun98`.
+    pub(super) fn start_proxy_tun_async(&mut self, endpoint: SocketAddr) {
+        if self.pending_op.is_some() {
+            return;
+        }
+
+        self.log_info(format!("Wrapping {endpoint} in {PROXY_TUN_IFACE}..."));
+        self.set_pending_op(PendingOp::StartingProxyTun);
+
+        let tx = self.op_tx.clone();
+        tokio::spawn(async move {
+            let result = timeout(TIMEOUT_PROXY_TUN, ProxyTun::start(&endpoint))
+                .await
+                .unwrap_or_else(|_| Err(timeout_err("proxy_tun_start")));
+            let _ = tx.send(AsyncOpResult::ProxyTunStarted { result });
         });
     }
 
@@ -918,7 +969,22 @@ impl App {
         };
         let lan_ip = session.lan_ip;
         let wan = session.wan.clone();
-        let vpn_dns = self.dns.effective();
+        // A proxy-TUN uplink can't carry UDP — DNS to a public resolver
+        // would die inside the tunnel, so it must talk TCP :53.
+        let transport = if self
+            .proxy_tun
+            .as_ref()
+            .is_some_and(|tun| tun.interface_info().name == session.upstream.name)
+        {
+            VpnTransport::TcpOnly
+        } else {
+            VpnTransport::UdpAndTcp
+        };
+        let vpn = VpnUpstream {
+            iface: session.upstream.name.clone(),
+            servers: self.dns.vpn_upstreams(),
+            transport,
+        };
         let block_setting = self.lists.block.clone();
         let allow_setting = self.lists.allow.clone();
         self.set_pending_op(PendingOp::StartingResolver);
@@ -944,7 +1010,7 @@ impl App {
                     block_enabled: block_setting.enabled,
                     allow_enabled: allow_setting.enabled,
                 };
-                let server = DnsServer::start(lan_ip, vpn_dns, wan.as_ref(), lists).await?;
+                let server = DnsServer::start(lan_ip, vpn, wan.as_ref(), lists).await?;
                 Ok((server, block, allow))
             })
             .await;

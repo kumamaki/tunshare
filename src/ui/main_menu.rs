@@ -105,6 +105,7 @@ pub fn render_main_menu(frame: &mut Frame, area: Rect, app: &App) {
             | MenuItem::ToggleNatPmp
             | MenuItem::SetDns
             | MenuItem::SetMtu
+            | MenuItem::CycleVpnDrop
             | MenuItem::ViewLists
             | MenuItem::RunDoctor => group_settings.push((i, item)),
             MenuItem::Quit => group_quit.push((i, item)),
@@ -326,6 +327,14 @@ fn menu_item_description(item: &MenuItem, app: &App) -> (&'static str, Vec<&'sta
                 "value if you know your tunnel's MTU.",
             ],
         ),
+        MenuItem::CycleVpnDrop => (
+            "VPN Drop Policy",
+            vec![
+                "What happens if the VPN utun drops.",
+                "Ignore keeps pf fail-closed so sharing",
+                "resumes automatically when VPN returns.",
+            ],
+        ),
         MenuItem::ViewLists => (
             "Domain filters",
             vec![
@@ -452,6 +461,7 @@ fn menu_item_label_str(item: &MenuItem) -> &'static str {
         MenuItem::ToggleNatPmp => "NAT-PMP Server",
         MenuItem::SetDns => "DNS Server",
         MenuItem::SetMtu => "Tunnel MTU",
+        MenuItem::CycleVpnDrop => "VPN Drop",
         MenuItem::ViewLists => "Domain filters",
         MenuItem::RunDoctor => "Run Doctor",
         MenuItem::Quit => "Quit",
@@ -499,6 +509,10 @@ fn menu_item_label_status(item: &MenuItem, app: &App) -> (String, Option<StatusB
         MenuItem::SetMtu => (
             "Tunnel MTU".to_string(),
             Some(StatusBadge::Value(app.mtu.active_label())),
+        ),
+        MenuItem::CycleVpnDrop => (
+            "VPN Drop".to_string(),
+            Some(StatusBadge::Value(app.vpn_drop_strategy.label())),
         ),
         MenuItem::ViewLists => {
             let badge = match (app.lists.block.enabled, app.lists.allow.enabled) {

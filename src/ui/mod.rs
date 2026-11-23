@@ -7,6 +7,7 @@ pub mod interface_select;
 pub mod lists;
 pub mod main_menu;
 pub mod preflight_modal;
+pub mod proxy_select;
 pub mod status;
 pub mod theme;
 pub mod widgets;

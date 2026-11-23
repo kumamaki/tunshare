@@ -31,7 +31,7 @@ use crate::config::{Config, ListsConfig};
 use crate::health::{HealthStatus, VpnDropStrategy};
 use crate::logging::FileLog;
 use crate::session::SharingSession;
-use crate::system::{DhcpServer, InterfaceInfo};
+use crate::system::{DhcpServer, InterfaceInfo, ProxyTun, SocksEndpoint};
 
 pub use async_ops::{AsyncOpResult, DebugInfo, PendingOp};
 pub use dns::{DnsConfig, DnsEditMode, DNS_PRESETS};
@@ -48,6 +48,14 @@ pub struct App {
     pub selected_vpn: Option<usize>,
     pub selected_lan: Option<usize>,
     pub session: Option<SharingSession>,
+    /// Managed sing-box child when the VPN uplink is a local SOCKS proxy
+    /// wrapped in `utun98`. Dropping it kills the tunnel.
+    pub proxy_tun: Option<ProxyTun>,
+    /// SOCKS endpoints found by the last probe (SelectingProxy screen).
+    pub proxy_endpoints: Vec<SocksEndpoint>,
+    pub selected_proxy: Option<usize>,
+    /// Scratch buffer for the EnteringProxy `host:port` input.
+    pub proxy_input: String,
     pub logs: VecDeque<LogEntry>,
     /// Always-on file logger (`v` toggles verbosity). `None` when setup
     /// failed — the panel log still works either way.
@@ -152,6 +160,10 @@ impl App {
             selected_vpn: None,
             selected_lan: None,
             session: None,
+            proxy_tun: None,
+            proxy_endpoints: Vec::new(),
+            selected_proxy: None,
+            proxy_input: String::new(),
             logs: VecDeque::with_capacity(log::MAX_LOG_ENTRIES),
             file_log: None,
             state: AppState::Menu,
@@ -285,6 +297,10 @@ impl App {
             }
             AppState::Menu => "↑/↓: Navigate  Enter: Select  l: Logs  v: Log debug  q: Quit",
             AppState::SelectingVpn => "↑/↓: Navigate  Enter: Select  Esc: Cancel",
+            AppState::SelectingProxy => {
+                "↑/↓: Navigate  Enter: Wrap in TUN  c: Custom endpoint  Esc: Back"
+            }
+            AppState::EnteringProxy => "Type host:port  Enter: Wrap in TUN  Esc: Back",
             AppState::SelectingLan => "↑/↓: Navigate  Enter: Select  ←: Back  Esc: Cancel",
             AppState::Active if self.show_debug => {
                 "d: Hide debug  s: Stop  l: Logs  v: Log debug  q: Quit"

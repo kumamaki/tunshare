@@ -255,6 +255,12 @@ async fn run_app() -> Result<()> {
                 AppState::SelectingVpn => {
                     render_vpn_selection(frame, chunks[2], &app);
                 }
+                AppState::SelectingProxy => {
+                    ui::proxy_select::render_proxy_selection(frame, chunks[2], &app);
+                }
+                AppState::EnteringProxy => {
+                    ui::proxy_select::render_proxy_input(frame, chunks[2], &app);
+                }
                 AppState::SelectingLan => {
                     render_lan_selection(frame, chunks[2], &app);
                 }

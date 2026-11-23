@@ -1,7 +1,10 @@
 //! Hickory `RuntimeProvider` that pins sockets to a Darwin iface via `IP_BOUND_IF`.
 //!
 //! Source-IP `bind(2)` does not pick the WAN uplink when the default route is a
-//! VPN tunnel. `IP_BOUND_IF` (ifindex from `if_nametoindex`) is the Darwin lever.
+//! VPN tunnel, and unbound VPN sockets fall back to WAN while a `utun` is torn
+//! down. `IP_BOUND_IF` (resolved per socket via `if_nametoindex`) pins every
+//! socket to the target interface and tracks `ifindex` changes across `utun`
+//! reconnects.
 
 use std::ffi::CString;
 use std::future::Future;
@@ -9,6 +12,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use hickory_resolver::net::runtime::{
@@ -31,21 +35,33 @@ pub fn ifindex(name: &str) -> Result<NonZeroU32> {
         .ok_or_else(|| TunshareError::Resolver(format!("unknown interface <{name}>")))
 }
 
+fn io_ifindex(name: &str) -> io::Result<NonZeroU32> {
+    ifindex(name)
+        .map_err(|error| io::Error::new(io::ErrorKind::AddrNotAvailable, error.to_string()))
+}
+
 /// Hickory provider that sets `IP_BOUND_IF` on every UDP/TCP socket it creates.
 #[derive(Clone)]
 pub struct BoundIfProvider {
     handle: TokioHandle,
-    index: NonZeroU32,
+    iface: Arc<str>,
     local_ip: Ipv4Addr,
 }
 
 impl BoundIfProvider {
     pub fn new(iface: &str, local_ip: Ipv4Addr) -> Result<Self> {
+        ifindex(iface)?;
         Ok(Self {
             handle: TokioHandle::default(),
-            index: ifindex(iface)?,
+            iface: Arc::from(iface),
             local_ip,
         })
+    }
+
+    /// Pin sockets to a point-to-point tunnel (`utun*`) and let the kernel pick
+    /// the tunnel's current IPv4 source address.
+    pub fn for_tunnel(iface: &str) -> Result<Self> {
+        Self::new(iface, Ipv4Addr::UNSPECIFIED)
     }
 }
 
@@ -65,9 +81,10 @@ impl RuntimeProvider for BoundIfProvider {
         _bind_addr: Option<SocketAddr>,
         wait_for: Option<Duration>,
     ) -> Pin<Box<dyn Send + Future<Output = io::Result<Self::Tcp>>>> {
-        let index = self.index;
+        let iface = Arc::clone(&self.iface);
         let local = SocketAddr::from((IpAddr::V4(self.local_ip), 0));
         Box::pin(async move {
+            let index = io_ifindex(&iface)?;
             let socket = bound_tcp_socket(index, local, server_addr)?;
             socket.set_nodelay(true)?;
             let wait_for = wait_for.unwrap_or(CONNECT_TIMEOUT);
@@ -87,12 +104,15 @@ impl RuntimeProvider for BoundIfProvider {
         local_addr: SocketAddr,
         _server_addr: SocketAddr,
     ) -> Pin<Box<dyn Send + Future<Output = io::Result<Self::Udp>>>> {
-        let index = self.index;
+        let iface = Arc::clone(&self.iface);
         let local = match local_addr.ip() {
             IpAddr::V4(Ipv4Addr::UNSPECIFIED) => SocketAddr::from((IpAddr::V4(self.local_ip), 0)),
             _ => local_addr,
         };
-        Box::pin(async move { bound_udp_socket(index, local) })
+        Box::pin(async move {
+            let index = io_ifindex(&iface)?;
+            bound_udp_socket(index, local)
+        })
     }
 }
 
@@ -112,7 +132,7 @@ fn bound_tcp_socket(
     if !server_addr.is_ipv4() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "WAN DNS is IPv4-only",
+            "bound-interface DNS is IPv4-only",
         ));
     }
     let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;

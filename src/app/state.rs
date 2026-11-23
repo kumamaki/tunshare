@@ -9,6 +9,10 @@ use super::App;
 pub enum AppState {
     Menu,
     SelectingVpn,
+    /// Picking a local SOCKS5 endpoint to wrap in a TUN.
+    SelectingProxy,
+    /// Typing a custom `host:port` SOCKS endpoint.
+    EnteringProxy,
     SelectingLan,
     Active,
     EditingDns,
@@ -33,6 +37,7 @@ pub enum MenuItem {
     ToggleNatPmp,
     SetDns,
     SetMtu,
+    CycleVpnDrop,
     ViewLists,
     RunDoctor,
     Quit,
@@ -75,6 +80,7 @@ impl App {
                 MenuItem::ToggleNatPmp,
                 MenuItem::SetDns,
                 MenuItem::SetMtu,
+                MenuItem::CycleVpnDrop,
                 MenuItem::ViewLists,
                 MenuItem::RunDoctor,
                 MenuItem::Quit,

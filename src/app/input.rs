@@ -9,6 +9,7 @@ use std::net::IpAddr;
 use crossterm::event::KeyCode;
 
 use crate::config::{LanMtu, MTU_MAX, MTU_MIN};
+use crate::system::{parse_endpoint, PROXY_SENTINEL_NAME, PROXY_TUN_IFACE};
 
 use super::dns::{DnsEditMode, DNS_PRESETS};
 use super::mtu::{MtuEditMode, Preset as MtuPreset, PRESETS as MTU_PRESETS};
@@ -36,7 +37,10 @@ impl App {
         if key == KeyCode::Char('v')
             && !matches!(
                 self.state,
-                AppState::EditingDns | AppState::EditingMtu | AppState::ViewingLists
+                AppState::EditingDns
+                    | AppState::EditingMtu
+                    | AppState::ViewingLists
+                    | AppState::EnteringProxy
             )
         {
             self.toggle_file_log_verbosity();
@@ -46,6 +50,8 @@ impl App {
         match self.state {
             AppState::Menu => self.handle_menu_key(key),
             AppState::SelectingVpn => self.handle_vpn_select_key(key),
+            AppState::SelectingProxy => self.handle_proxy_select_key(key),
+            AppState::EnteringProxy => self.handle_proxy_input_key(key),
             AppState::SelectingLan => self.handle_lan_select_key(key),
             AppState::Active => self.handle_active_key(key),
             AppState::EditingDns => self.handle_dns_edit_key(key),
@@ -93,6 +99,7 @@ impl App {
                         MenuItem::ToggleNatPmp => self.toggle_natpmp_preference(),
                         MenuItem::SetDns => self.start_dns_edit(),
                         MenuItem::SetMtu => self.start_mtu_edit(),
+                        MenuItem::CycleVpnDrop => self.cycle_vpn_drop_strategy(),
                         MenuItem::ViewLists => self.open_lists(),
                         MenuItem::RunDoctor => self.start_doctor(),
                         MenuItem::Quit => self.quit(),
@@ -138,13 +145,81 @@ impl App {
             KeyCode::Enter => {
                 if let Some(vpn_idx) = self.selected_vpn {
                     if let Some(vpn) = self.vpn_interfaces.get(vpn_idx) {
-                        self.discover_dns_async(vpn.name.clone());
+                        if vpn.name == PROXY_SENTINEL_NAME {
+                            self.detect_proxies_async();
+                        } else {
+                            self.discover_dns_async(vpn.name.clone());
+                        }
                     }
                 }
             }
             KeyCode::Esc | KeyCode::Char('q') => {
+                self.kill_proxy_tun();
                 self.state = AppState::Menu;
                 self.log_info("Cancelled interface selection");
+            }
+            _ => {}
+        }
+    }
+
+    /// Drop the managed proxy-TUN child, if one is running.
+    fn kill_proxy_tun(&mut self) {
+        if self.proxy_tun.take().is_some() {
+            self.log_info(format!("Stopped proxy TUN ({PROXY_TUN_IFACE})"));
+        }
+    }
+
+    fn handle_proxy_select_key(&mut self, key: KeyCode) {
+        match key {
+            KeyCode::Up | KeyCode::Char('k') => {
+                if let Some(idx) = self.selected_proxy {
+                    if idx > 0 {
+                        self.selected_proxy = Some(idx - 1);
+                    }
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if let Some(idx) = self.selected_proxy {
+                    if idx < self.proxy_endpoints.len().saturating_sub(1) {
+                        self.selected_proxy = Some(idx + 1);
+                    }
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(endpoint) = self
+                    .selected_proxy
+                    .and_then(|i| self.proxy_endpoints.get(i))
+                {
+                    match parse_endpoint(&endpoint.addr) {
+                        Ok(addr) => self.start_proxy_tun_async(addr),
+                        Err(e) => self.log_error(e.to_string()),
+                    }
+                }
+            }
+            KeyCode::Char('c') => {
+                self.proxy_input.clear();
+                self.state = AppState::EnteringProxy;
+            }
+            KeyCode::Char('r') => self.detect_proxies_async(),
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Backspace => {
+                self.state = AppState::SelectingVpn;
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_proxy_input_key(&mut self, key: KeyCode) {
+        match key {
+            KeyCode::Char(c) => self.proxy_input.push(c),
+            KeyCode::Backspace => {
+                self.proxy_input.pop();
+            }
+            KeyCode::Enter => match parse_endpoint(&self.proxy_input) {
+                Ok(addr) => self.start_proxy_tun_async(addr),
+                Err(e) => self.log_error(e.to_string()),
+            },
+            KeyCode::Esc => {
+                self.state = AppState::SelectingProxy;
             }
             _ => {}
         }
@@ -168,6 +243,9 @@ impl App {
             }
             KeyCode::Enter => self.confirm_lan_selection(),
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Backspace => {
+                // Going back to pick a different uplink — a live proxy-TUN
+                // child is stale now, not at share-stop time.
+                self.kill_proxy_tun();
                 self.state = AppState::SelectingVpn;
                 self.log_info("Back to VPN selection");
             }
@@ -809,6 +887,15 @@ impl App {
         } else {
             self.log_info("NAT-PMP server disabled");
         }
+        self.save_preferences();
+    }
+
+    fn cycle_vpn_drop_strategy(&mut self) {
+        self.vpn_drop_strategy = self.vpn_drop_strategy.next();
+        self.log_info(format!(
+            "VPN drop strategy set to <{}>",
+            self.vpn_drop_strategy.label()
+        ));
         self.save_preferences();
     }
 

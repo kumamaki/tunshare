@@ -37,10 +37,12 @@ Release builds are produced by CI for distribution. For ad-hoc optimized testing
 - `natpmp.rs` - Native NAT-PMP server (RFC 6886) for automatic port mapping, replaces external miniupnpd
 - `lists.rs` - block/allow list fetch, cache, suffix match
 - `resolver.rs` - LAN `:53` DNS server (hickory)
+- `proxy_tun.rs` - wraps a local SOCKS5 endpoint in a sing-box utun (`auto_route`) so it can serve as the VPN uplink
 
 **`src/ui/`** - TUI components using ratatui:
 - `main_menu.rs` - Main menu and connection info
 - `interface_select.rs` - VPN/LAN interface selection
+- `proxy_select.rs` - local SOCKS endpoint picker (discovered ports + custom input)
 - `lists.rs` - Domain filters screen (Block / WAN bypass, per-source)
 - `status.rs` - Log panel and loading indicators
 - `debug.rs` - Debug overlay panel

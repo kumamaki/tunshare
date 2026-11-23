@@ -57,6 +57,22 @@ impl VpnDropStrategy {
             Self::Ignore => None,
         }
     }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::WaitWithTimeout { .. } => Self::Ignore,
+            Self::Ignore => Self::AutoStop,
+            Self::AutoStop => Self::default(),
+        }
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::WaitWithTimeout { timeout_secs } => format!("wait {timeout_secs}s"),
+            Self::Ignore => "ignore".into(),
+            Self::AutoStop => "auto-stop".into(),
+        }
+    }
 }
 
 /// Fields needed to re-merge MAIN hooks / reload `com.tunshare` if health
