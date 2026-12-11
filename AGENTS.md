@@ -71,7 +71,7 @@ This project uses [beads](https://github.com/steveyegge/beads) for all task trac
 - File a `bd` issue **before** writing code; claim it (`bd update <id> --claim`) when you start.
 - Once a bead is claimed, use `TodoWrite` to break it into in-session sub-tasks (or load the breakdown from the bead's `--design`/`--notes` if it's already there). TodoWrite is for the *execution slice* of one bead; `bd` is for everything that outlives the session.
 - Before saying "done" at end of a session, close every completed issue: `bd close <id1> <id2> …`.
-- `.beads/issues.jsonl` is committable — include it in commits without asking.
+- `.beads/` is gitignored — never commit it.
 
 ### Commands
 
