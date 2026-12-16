@@ -7,9 +7,20 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-16
+
+### Added
+- **VPN Drop** cycle setting in the main menu (`wait 15s`, `ignore`, `auto-stop`). Under `ignore`, `pf` stays fail-closed while the tunnel is absent and resumes sharing when it comes back.
+- Local SOCKS5 TUN uplink via `sing-box` (`proxy_tun`), with automatic local port discovery and custom endpoint entry.
+- Daily rolling file logs under Application Support, a live `v` verbosity toggle between info and debug, and `TUNSHARE_LOG` launch level support.
+
 ### Fixed
 - MAIN now has `scrub-anchor` for `com.tunshare`. Filter `anchor` never ran the MSS clamp, so fat TLS still RST until that hook existed.
-- Inbound `max-mss` sits above the catch-all `scrub in all`. pf scrub is first-match, so the clamp never ran while that catch-all was first.
+- Returning `SYN-ACK` packets are now clamped inbound on the VPN interface (`scrub in on $ext_if ... max-mss`), so non-proxied TCP uploads (such as SSH and `git push`) stay within the tunnel MTU.
+- Removed `no-df` from the pf scrub rules. Oversized DF packets now keep DF for PMTUD instead of silently fragmenting across the tunnel and getting dropped or RST by strict edges.
+- Concurrent path MTU probing per round so Auto MTU finds the real tunnel MTU instead of timing out to the 576 floor.
+- Non-blocking LAN `:53` resolver so one dropped upstream DNS reply no longer stalls every shared client.
+- Fail-closed VPN DNS pinning (`IP_BOUND_IF`) with RFC 8767 serve-stale caching so tunnel drops neither leak lookups to the WAN nor poison `mDNSResponder` with SOA-less `SERVFAIL`.
 
 ## [0.4.0] - 2026-09-15
 
@@ -82,7 +93,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Debug overlay with live pf rules, NAT-PMP mappings, interface state.
 - Drop-safe cleanup of all firewall, IP forwarding, DHCP, and NAT-PMP state.
 
-[Unreleased]: https://github.com/kumamaki/tunshare/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/kumamaki/tunshare/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/kumamaki/tunshare/releases/tag/v0.5.0
 [0.4.0]: https://github.com/kumamaki/tunshare/releases/tag/v0.4.0
 [0.3.0]: https://github.com/kumamaki/tunshare/releases/tag/v0.3.0
 [0.2.0]: https://github.com/kumamaki/tunshare/releases/tag/v0.2.0
