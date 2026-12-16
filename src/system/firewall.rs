@@ -105,10 +105,12 @@ impl Firewall {
 
     /// Anchor body: scrub, table, NAT, DNS rdr, filter. No MAIN hooks.
     ///
-    /// MSS clamp is inbound on the share iface, before source NAT. Scrub
-    /// is first-match, so the clamp sits above the catch-all `no-df`.
-    /// An `out on $ext_if from $int_if:network` clamp never matches: NAT
-    /// has already rewritten the source to the utun address.
+    /// MSS is clamped in both directions so neither peer advertises a segment
+    /// larger than the tunnel MTU: LAN SYNs inbound on `$int_if` (before NAT
+    /// rewrites their source, skipping `<tunshare_bypass>`), returning
+    /// SYN-ACKs inbound on `$ext_if`, and host-originated SYNs outbound on
+    /// `$ext_if`. DF is preserved so oversized UDP/ICMP triggers PMTUD instead
+    /// of silently fragmenting across the tunnel.
     pub fn generate_rules(
         vpn_if: &str,
         lan_if: &str,
@@ -150,9 +152,9 @@ impl Firewall {
 ext_if = "{vpn_if}"
 int_if = "{lan_if}"
 {wan_macro}{table_line}
-scrub in on $int_if inet proto tcp from $int_if:network {lan_mss_to} no-df max-mss {mss}
+scrub in on $int_if inet proto tcp from $int_if:network {lan_mss_to} max-mss {mss}
+scrub in on $ext_if inet proto tcp all max-mss {mss}
 scrub out on $ext_if inet proto tcp from ($ext_if) to any max-mss {mss}
-scrub in all no-df
 {vpn_nat}
 {extra_nat}rdr on $int_if inet proto udp from $int_if:network to any port 53 -> {lan_ip}
 rdr on $int_if inet proto tcp from $int_if:network to any port 53 -> {lan_ip}
@@ -896,17 +898,6 @@ mod tests {
         }
     }
 
-    fn assert_inbound_mss_before_catch_all(rules: &str, inbound: &str) {
-        let inbound_at = rules.find(inbound).expect(inbound);
-        let catch_all = rules
-            .find("scrub in all no-df")
-            .expect("scrub in all no-df");
-        assert!(
-            inbound_at < catch_all,
-            "inbound max-mss must precede catch-all"
-        );
-    }
-
     #[test]
     fn generate_rules_always_redirects_dns() {
         let rules =
@@ -920,15 +911,12 @@ mod tests {
         assert!(rules
             .contains("nat on $ext_if inet from $int_if:network to any -> ($ext_if) static-port"));
         assert!(rules.contains(
-            "scrub in on $int_if inet proto tcp from $int_if:network to any no-df max-mss 1400"
+            "scrub in on $int_if inet proto tcp from $int_if:network to any max-mss 1400"
         ));
+        assert!(rules.contains("scrub in on $ext_if inet proto tcp all max-mss 1400"));
         assert!(rules
             .contains("scrub out on $ext_if inet proto tcp from ($ext_if) to any max-mss 1400"));
-        assert_inbound_mss_before_catch_all(
-            &rules,
-            "scrub in on $int_if inet proto tcp from $int_if:network to any no-df max-mss 1400",
-        );
-        assert!(!rules.contains("from $int_if:network to any max-mss"));
+        assert!(!rules.contains("no-df"));
         assert!(!rules.contains("tunshare_bypass"));
         assert!(!rules.contains("route-to"));
         assert!(!rules.contains("rdr-anchor"));
@@ -954,14 +942,12 @@ mod tests {
             "pass in quick on $int_if route-to ($wan_if $wan_gw) inet from $int_if:network to <tunshare_bypass> keep state"
         ));
         assert!(rules.contains(
-            "scrub in on $int_if inet proto tcp from $int_if:network to ! <tunshare_bypass> no-df max-mss 1400"
+            "scrub in on $int_if inet proto tcp from $int_if:network to ! <tunshare_bypass> max-mss 1400"
         ));
+        assert!(rules.contains("scrub in on $ext_if inet proto tcp all max-mss 1400"));
         assert!(rules
             .contains("scrub out on $ext_if inet proto tcp from ($ext_if) to any max-mss 1400"));
-        assert_inbound_mss_before_catch_all(
-            &rules,
-            "scrub in on $int_if inet proto tcp from $int_if:network to ! <tunshare_bypass> no-df max-mss 1400",
-        );
+        assert!(!rules.contains("no-df"));
         assert!(!rules.contains("scrub out on $wan_if"));
         assert!(!rules.contains("to <tunshare_bypass> route-to"));
         assert!(!rules.contains("route-to ($int_if"));
