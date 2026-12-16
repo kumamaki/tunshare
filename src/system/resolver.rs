@@ -35,7 +35,7 @@ use crate::system::firewall::Firewall;
 use crate::system::lists::DomainSet;
 use crate::system::WanUplink;
 
-/// Flat pf-table lifetime. Real DNS TTLs are a later-bead nicety.
+/// Flat pf-table lifetime. Real DNS TTLs are a later-work nicety.
 const BYPASS_TTL: Duration = Duration::from_secs(3600);
 const EVICT_TICK: Duration = Duration::from_secs(60);
 const UDP_BUF: usize = 4096;

@@ -7,10 +7,6 @@
 justfile.local
 
 # Local agent & tracker files
-.beads/
-.beads.gate.lock
 .claude/
 .factory/
-.dolt/
 *.db
-.beads-credential-key
