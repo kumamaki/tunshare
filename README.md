@@ -6,55 +6,51 @@
   </picture>
 </p>
 
-
-
 # tunshare
 
-A macOS TUI application that shares your VPN connection over LAN. Point other devices at your Mac and they get VPN-tunneled internet without needing their own VPN client.
+A macOS TUI app that shares your VPN connection over LAN via macOS `pf` NAT. Point other devices at your Mac to route their traffic through your VPN without installing a VPN client on each device.
+
+![tunshare active sharing screen showing VPN to LAN routing, live throughput sparklines, and activity logs](./assets/tui-active.png)
 
 ## Why
 
-macOS has built-in Internet Sharing, but it doesn't show most VPN interfaces. If your VPN creates a `utun` tunnel, it simply won't appear in the sharing dropdown -- there's no workaround in System Settings.
+macOS includes built-in Internet Sharing, but System Settings hides most `utun` VPN interfaces from the sharing menu.
 
-tunshare exists because of that gap. It detects your VPN tunnel directly, sets up NAT through macOS's `pf` firewall, and shares the connection over your LAN. Any device on your network -- smart TVs, game consoles, IoT gadgets, anything -- gets VPN-tunneled internet without needing its own VPN client.
+`tunshare` reads your active `utun` tunnel directly, configures NAT and MSS clamping in macOS `pf`, and shares the connection over a wired LAN interface. Smart TVs, game consoles, phones, and IoT devices get VPN-tunneled internet through your Mac.
 
 ## Features
 
-- **NAT via pf** -- uses macOS's built-in packet filter, no third-party kernel extensions
-- **Auto-detection** -- discovers VPN and LAN interfaces automatically (with manual override)
-- **DHCP server** -- optionally runs `dnsmasq` so connected devices get IP addresses without manual config
-- **NAT-PMP** -- native RFC 6886 server for automatic port mapping (replaces external miniupnpd)
-- **DNS capture** -- LAN DNS is always this Mac (DHCP option 6 + pf `rdr` of port 53). Presets pick the VPN-path resolver behind that.
-- **Domain filters** -- two-column TUI: Block (NXDOMAIN) and WAN bypass (split-tunnel). Each column has a master switch plus per-source on/off; add custom URLs in the TUI. Builtins stay, disable-only. Extra lists (HaGeZi Light/TIF, 1Hosts Lite, Phishing Army, China WAN) default off so enabling Block does not fetch megabytes. WAN bypass needs a WAN uplink besides LAN/VPN.
-- **Health monitoring** -- detects VPN disconnects and IP forwarding changes within seconds, shown in the header
-- **Persistent preferences** -- DHCP, NAT-PMP, DNS, and domain-filter toggles are saved across sessions
-- **Debug panel** -- live view of active firewall rules, interface state, and NAT-PMP mappings
-- **Clean shutdown** -- all firewall rules, IP forwarding, DHCP, and NAT-PMP are torn down on exit (even on panic)
+- **NAT via `pf`**: uses macOS's built-in packet filter with no third-party kernel extensions.
+- **Auto-detection**: discovers VPN and wired LAN interfaces automatically, with manual override.
+- **Path-MTU MSS clamping**: probes tunnel MTU and clamps TCP MSS in `pf` so large packets do not stall over encapsulating VPNs.
+- **DHCP server**: optionally runs `dnsmasq` so LAN devices receive IPs and DNS automatically.
+- **NAT-PMP**: built-in RFC 6886 server for automatic port mapping on the LAN interface.
+- **DNS capture**: binds an in-process LAN DNS resolver on port 53 and redirects LAN DNS queries to this Mac.
+- **Domain filters**: blocks ads or trackers (`NXDOMAIN`) and split-tunnels selected domains directly out your WAN uplink.
+- **Live telemetry and health checks**: shows real-time throughput sparklines and detects VPN drops or IP forwarding changes within seconds.
+- **Debug panel and CLI status**: inspect live `pf` rules, NAT-PMP mappings, and filter state in the TUI or from another terminal.
+- **Clean teardown**: removes `pf` rules, restores IP forwarding, and stops DHCP, DNS, and NAT-PMP on exit or panic.
 
 ## Requirements
 
-- **macOS 11 (Big Sur) or later** (uses `pf` firewall and macOS-specific `sysctl`)
+- **macOS 11 (Big Sur) or later** (uses `pf` and macOS `sysctl`)
 - **Root privileges** (`sudo`)
-- **A wired LAN interface** (built-in ethernet, USB-ethernet, Thunderbolt-ethernet). See [Wired only](#wired-only) below.
-- **Rust 1.85+** (if building from source)
-- **Optional:** `dnsmasq` for DHCP (`brew install dnsmasq`)
-- **Optional:** `just` for task runner commands (`brew install just`)
+- **A wired LAN interface** (built-in Ethernet, USB Ethernet, or Thunderbolt Ethernet; see [Wired only](#wired-only))
+- **Optional**: `dnsmasq` for automatic DHCP (`brew install dnsmasq`)
 
 ### Wired only
 
-tunshare shares VPN traffic over a **wired** network interface. Wi-Fi is excluded from the LAN picker because your Mac would be a Wi-Fi *client*, not an access point — installing NAT rules on `en0` when it's joined to someone else's SSID can't reach any other devices.
+`tunshare` shares VPN traffic over a wired Ethernet interface. Wi-Fi is excluded from the LAN picker because a Mac joined to an existing Wi-Fi network acts as a client, not an access point.
 
-If you want **wireless** clients to receive VPN traffic, the supported pattern is a travel router (or any router that supports AP mode) plugged into your Mac's ethernet:
-
+To share your VPN with wireless devices, plug a travel router (or any router set to AP mode) into your Mac's Ethernet port:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./assets/diagram-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="./assets/diagram-light.png">
-  <img src="./assets/diagram-light.png" alt="Topology: VPN → Mac (tunshare) → router (AP mode) → Wi-Fi clients">
+  <img src="./assets/diagram-light.png" alt="Topology: utun VPN tunnel to Mac running tunshare, over Ethernet to a router in AP mode, to Wi-Fi and wired clients">
 </picture>
 
-
-The Mac runs tunshare against the ethernet interface; the router's WAN port plugs into that ethernet; clients join the router's SSID and get VPN-tunneled internet. macOS's own Internet Sharing (which *can* drive a Wi-Fi AP) conflicts with tunshare's `pf` rules and is intentionally not used.
+Plug the router's WAN port into your Mac's Ethernet interface and join the router's Wi-Fi network from your devices. macOS's own Internet Sharing conflicts with `tunshare`'s `pf` rules and stays off.
 
 ## Installation
 
@@ -67,13 +63,15 @@ brew install tunshare
 
 ### Build from source
 
+Requires **Rust 1.85+**.
+
 ```bash
-git clone https://github.com/kumamaki/tunshare.git
+git clone https://tangled.org/kumamaki.tngl.sh/tunshare
 cd tunshare
 cargo build --release
 ```
 
-The binary is at `./target/release/tunshare`.
+The binary is written to `./target/release/tunshare`.
 
 ## Usage
 
@@ -81,18 +79,43 @@ The binary is at `./target/release/tunshare`.
 sudo tunshare
 ```
 
-### Status (no TUI)
+### Workflow
 
-Inspect a running (or leftover) session from another terminal. Same binary, no checkout required.
+1. Run `sudo tunshare`.
+2. Select **Start VPN Sharing** from the main menu.
+3. Choose your VPN interface or accept the auto-detected tunnel.
+4. Choose your wired LAN interface.
+5. Configure DNS presets or open **Domain filters** if you want blocking or split-tunneling.
+6. Press `s` to stop sharing, or `q` to quit and tear down all rules.
+
+### Domain filters
+
+Press `l` while sharing (or open **Domain filters** from the menu) to manage the two filter columns:
+
+![tunshare Domain filters screen with Block and WAN bypass columns](./assets/tui-filters.png)
+
+- **Block**: answers matching DNS queries with `NXDOMAIN` before any traffic leaves your Mac.
+- **WAN bypass**: resolves matching domains via your WAN DNS and adds their IPs to the `<tunshare_bypass>` `pf` table so they route directly out your WAN uplink instead of the VPN. Requires an active WAN uplink separate from your LAN and VPN interfaces.
+- **Sources**: each column has a master switch and per-source toggles. Built-in sources can be disabled but stay listed, optional larger lists (`HaGeZi Light`, `HaGeZi TIF`, `1Hosts Lite`, `Phishing Army`, `CN direct`) start off to avoid unnecessary downloads, and you can add or remove custom list URLs in the TUI.
+
+### Preflight checks and live status
+
+Run diagnostic checks before starting (works with or without `sudo`; root-only checks report warnings when run unprivileged):
+
+```bash
+tunshare --doctor
+```
+
+Inspect an active session or verify leftover firewall state from another terminal:
 
 ```bash
 sudo tunshare status
-sudo tunshare status --check digikala.com
+sudo tunshare status --check example.com
 ```
 
-`--doctor` is preflight (can I start). `status` is live: process + pf NAT/rdr + WAN bypass table + list cache. `--check NAME` classifies NAME against cached lists, queries the LAN resolver, and for WAN-bypass names expects the A records in `<tunshare_bypass>`.
-
-Exit `0` when the snapshot is consistent (sharing on and pf matches, or TUI down with no leftover NAT). `1` on leftover rules, TUI-without-sharing, or a name on neither list. `2` when the name is listed but the probe failed.
+- `status` checks the running process, `pf` NAT and DNS redirect rules, the `<tunshare_bypass>` table, and the filter cache.
+- `--check NAME` checks which filter list matches `NAME`, queries the LAN resolver, and verifies that WAN-bypass IPs appear in `<tunshare_bypass>`.
+- **Exit codes**: `0` when state is consistent (sharing matches `pf`, or idle with no leftover rules), `1` on leftover rules, a mismatch, or an unlisted name under `--check`, and `2` when a listed name fails its live probe.
 
 ### Keyboard shortcuts
 
@@ -100,47 +123,43 @@ Exit `0` when the snapshot is consistent (sharing on and pf matches, or TUI down
 |-----|--------|
 | `Up` / `k` | Navigate up |
 | `Down` / `j` | Navigate down |
-| `Enter` | Select / confirm |
-| `Esc` | Cancel / go back |
+| `Enter` | Select or toggle |
+| `Esc` | Cancel or go back |
 | `s` | Stop sharing (when active) |
 | `d` | Toggle debug panel (when active) |
-| `l` | Domain filters (while sharing) / expand logs (idle menu) |
-| `x` | Remove a custom source on Domain filters (builtins stay) |
+| `l` | Open Domain filters (when active) or expand logs (idle menu) |
+| `v` | Toggle verbose file logging |
 | `Tab` / `←` `→` | Switch Domain filters column |
-| `r` | Refresh Domain filters (on that screen) |
+| `x` | Remove a custom source on Domain filters |
+| `r` | Refresh Domain filters |
 | `q` | Quit |
 | `Ctrl+C` | Force quit |
 
-### Workflow
-
-1. Launch with `sudo tunshare`
-2. Select **Start VPN Sharing** from the menu
-3. Pick your VPN interface (or let it auto-detect)
-4. Pick your LAN interface
-5. Optionally configure DNS (the LAN resolver on this Mac; presets choose the VPN-path upstream)
-6. Optionally open **Domain filters** to turn on Block or WAN bypass, toggle sources, or add URLs
-7. Traffic from LAN devices now routes through your VPN (WAN-bypass domains go out WAN)
-8. Press `s` to stop, `q` to quit
-
 ## How it works
 
-1. **IP forwarding** -- enables `net.inet.ip.forwarding` via `sysctl`
-2. **pf NAT rules** -- masquerades LAN traffic behind the VPN; always redirects LAN `:53` to this Mac. With WAN bypass on, destinations in `<tunshare_bypass>` NAT/`route-to` the WAN uplink
-3. **DHCP** -- if `dnsmasq` is installed, runs it on the LAN interface (DHCP only, `port=0`) and advertises this Mac as DNS
-4. **LAN resolver** -- in-process DNS on LAN `:53`. Blocked names → NXDOMAIN. WAN-bypass names resolve via WAN DNS, then join the pf bypass table before the answer
-5. **NAT-PMP** -- runs a native NAT-PMP server (RFC 6886) on the LAN interface for automatic port mapping
-6. **Cleanup** -- on exit (normal, error, or panic), the resolver, firewall, IP forwarding, DHCP, and NAT-PMP are torn down
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./assets/routing-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="./assets/routing-light.png">
+  <img src="./assets/routing-light.png" alt="Packet flow: LAN client traffic enters Mac running tunshare LAN DNS resolver and pf firewall, splitting into NXDOMAIN for blocked domains, direct WAN uplink for bypass matches, and encrypted VPN tunnel for default traffic">
+</picture>
+
+1. **IP forwarding**: sets `net.inet.ip.forwarding = 1` via `sysctl`.
+2. **`pf` NAT and MSS clamp**: masquerades LAN traffic behind the VPN interface, clamps TCP MSS to the tunnel's effective MTU, redirects LAN port 53 to this Mac, and routes `<tunshare_bypass>` destinations out the WAN uplink when WAN bypass is active.
+3. **DHCP**: when `dnsmasq` is installed and enabled, serves DHCP on the LAN interface (`port=0`) and advertises this Mac as the DNS server.
+4. **LAN DNS resolver**: listens on LAN port 53, answers blocked names with `NXDOMAIN`, resolves WAN-bypass names via WAN DNS and populates `<tunshare_bypass>` before replying, and forwards all other queries over the VPN path.
+5. **NAT-PMP**: runs an in-process RFC 6886 server on the LAN interface for automatic port mapping.
+6. **Cleanup**: tears down the resolver, `pf` rules, IP forwarding, DHCP, and NAT-PMP on normal exit, error, or panic.
 
 ## Development
 
-Requires [just](https://github.com/casey/just) for task running.
+Requires **Rust 1.85+** and [just](https://github.com/casey/just).
 
 ```bash
-just check       # Full check: format, lint, test, build
-just dev         # Run in development mode (debug build)
-just build       # Build debug version
+just check       # Format, lint, test, and build
+just dev         # Run debug build
+just build       # Build debug binary
 just lint        # Run clippy
-just test        # Run tests
+just test        # Run unit tests
 just fmt         # Format code
 just run-release # Build release and run with sudo
 ```
